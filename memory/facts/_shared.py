@@ -18,9 +18,14 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import threading
+from collections.abc import Iterable
 from memory.scopes import subject_from_entry
-from utils.language_utils import detect_prompt_language_with_ascii_fallback
+from utils.language_utils import (
+    detect_prompt_language_with_ascii_fallback,
+    normalize_language_code,
+)
 from utils.logger_config import get_module_logger
 
 from memory import facts as _facts_facade
@@ -39,16 +44,78 @@ SHARED_SOURCE_OVERLAP = 0.0
 EXTRACTION_PATH_B = "path_b"
 
 
+_ASCII_EDGE_RE = re.compile(r"^[A-Za-z0-9].*[A-Za-z0-9]$|^[A-Za-z0-9]$")
+_SYNTHETIC_APP_EVENT_LINE_RE = re.compile(
+    r"^\s*\[App [^\]]+event; not a user quote\].*$",
+    re.IGNORECASE,
+)
+_CJK_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_CJK_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_CJK_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+_ASCII_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def _strip_ignored_names(text: str, ignore_names: Iterable[str | None] | None) -> str:
+    """Remove synthetic app-event lines and participant names before script detection."""
+    if not text:
+        return text
+    natural_lines = [
+        line for line in text.splitlines()
+        if not _SYNTHETIC_APP_EVENT_LINE_RE.match(line)
+    ]
+    result = "\n".join(natural_lines) if natural_lines else text
+    if not ignore_names:
+        return result
+    cleaned = [
+        name.strip()
+        for name in ignore_names
+        if isinstance(name, str) and len(name.strip()) >= 2
+    ]
+    if not cleaned:
+        return result
+    for name in sorted(set(cleaned), key=len, reverse=True):
+        if _ASCII_EDGE_RE.match(name):
+            result = re.sub(
+                rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])",
+                " ",
+                result,
+                flags=re.IGNORECASE,
+            )
+        else:
+            result = result.replace(name, " ")
+    return result
+
+
 def _detect_fact_extraction_prompt_language(
     text: str,
     *,
     ui_language: str | None = None,
+    ignore_names: Iterable[str | None] | None = None,
 ) -> str:
-    """Resolve Stage-1 prompt language without losing ASCII es/pt input."""
-    return detect_prompt_language_with_ascii_fallback(
-        text,
-        ui_language=ui_language or _facts_facade.get_global_language_full(),
+    """Resolve Stage-1 prompt language without losing ASCII es/pt or CJK+English-title input."""
+    resolved_ui = ui_language or _facts_facade.get_global_language_full()
+    sample = _strip_ignored_names(text, ignore_names)
+    detected = detect_prompt_language_with_ascii_fallback(
+        sample,
+        ui_language=resolved_ui,
     )
+    if detected == "en" and sample:
+        han = len(_CJK_HAN_RE.findall(sample))
+        kana = len(_CJK_KANA_RE.findall(sample))
+        hangul = len(_CJK_HANGUL_RE.findall(sample))
+        latin = len(_ASCII_LATIN_RE.findall(sample))
+        if kana >= 2 and (han + kana) * 3 >= latin:
+            return "ja"
+        if hangul >= 3 and hangul * 3 >= latin:
+            return "ko"
+        if han >= 4 and han * 3 >= latin:
+            try:
+                if normalize_language_code(resolved_ui, format="full") == "zh-TW":
+                    return "zh-TW"
+            except Exception:
+                pass
+            return "zh"
+    return detected
 
 
 _ARCHIVE_AGE_DAYS = 7          # Archive absorbed facts older than this many days.

@@ -19,7 +19,7 @@ import httpx
 from config.prompts.prompts_memory import get_forge_scope_hint
 from config.visit_settings import VISIT_MEMORY_PLATFORM
 from memory.scopes import subject_from_entry
-from utils.language_utils import get_global_language_full
+from utils.language_utils import get_global_language_full, normalize_language_code
 
 logger = logging.getLogger("neko.card_forge_facts")
 
@@ -283,6 +283,108 @@ def _looks_like_machine_log(item: dict[str, Any]) -> bool:
     )
 
 
+_SCOPE_HINT_KINDS = ("group_chat", "group_participant", "participant")
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_LATIN_RE = re.compile(r"[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff]+(?:'[A-Za-z]+)?")
+_LOWERCASE_LATIN_RE = re.compile(r"[a-z\u00df-\u00f6\u00f8-\u00ff]")
+_TITLE_CASE_WORD_RE = re.compile(r"^[A-Z\u00c0-\u00d6\u00d8-\u00de][a-z\u00df-\u00f6\u00f8-\u00ff]+(?:'[a-z]+)?$")
+_UPPER_ACRONYM_RE = re.compile(r"^[A-Z]{2,}$")
+_TITLE_CONNECTORS = frozenset({"a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with"})
+_UI_LANGUAGE_SCRIPTS: dict[str, frozenset[str]] = {
+    "zh": frozenset({"han"}),
+    "ja": frozenset({"kana", "han"}),
+    "ko": frozenset({"hangul"}),
+    "ru": frozenset({"cyrillic"}),
+    "en": frozenset({"latin"}),
+    "es": frozenset({"latin"}),
+    "pt": frozenset({"latin"}),
+}
+
+
+def _strip_forge_scope_hint(text: str, lang: str) -> str:
+    for kind in _SCOPE_HINT_KINDS:
+        for visit in (True, False):
+            hint = get_forge_scope_hint(kind, visit=visit, lang=lang)
+            if hint and text.startswith(hint):
+                return text[len(hint):]
+    return text
+
+
+def _mixed_latin_prose_words(text: str) -> list[str]:
+    words = _LATIN_WORD_RE.findall(text)
+    if not words:
+        return []
+    title_or_acronym = [bool(_TITLE_CASE_WORD_RE.match(word) or _UPPER_ACRONYM_RE.match(word)) for word in words]
+    prose: list[str] = []
+    for index, word in enumerate(words):
+        if title_or_acronym[index]:
+            continue
+        if (
+            word.lower() in _TITLE_CONNECTORS
+            and index > 0
+            and index + 1 < len(words)
+            and title_or_acronym[index - 1]
+            and title_or_acronym[index + 1]
+        ):
+            continue
+        if _LOWERCASE_LATIN_RE.search(word):
+            prose.append(word)
+    return prose
+
+
+def _dominant_script(text: str) -> str | None:
+    if not text or not text.strip():
+        return None
+    han = len(_HAN_RE.findall(text))
+    kana = len(_KANA_RE.findall(text))
+    hangul = len(_HANGUL_RE.findall(text))
+    cyrillic = len(_CYRILLIC_RE.findall(text))
+    all_latin = len(_LATIN_RE.findall(text))
+    non_latin = han + kana + hangul + cyrillic
+    if non_latin + all_latin == 0:
+        return None
+    if non_latin > 0 and all_latin > 0:
+        prose_words = _mixed_latin_prose_words(text)
+        prose_latin = sum(len(_LATIN_RE.findall(word)) for word in prose_words)
+        if (
+            non_latin <= 4
+            and len(prose_words) >= 2
+            and all_latin >= non_latin * 6
+            and all_latin / (non_latin + all_latin) >= 0.85
+        ):
+            return "latin"
+        latin = prose_latin
+    else:
+        latin = all_latin
+    if kana > 0 and (han + kana) * 3 >= latin and (han + kana) >= hangul and (han + kana) >= cyrillic:
+        return "kana"
+    if hangul > 0 and hangul * 3 >= latin and hangul >= han and hangul >= cyrillic:
+        return "hangul"
+    if han > 0 and han * 3 >= latin and han >= cyrillic:
+        return "han"
+    if cyrillic > 0 and cyrillic >= latin:
+        return "cyrillic"
+    if all_latin > 0:
+        return "latin"
+    return None
+
+
+def _matches_ui_language(text: str, lang: str) -> bool:
+    """Whether ``text`` agrees with the UI language's script (neutral text matches)."""
+    script = _dominant_script(_strip_forge_scope_hint(text, lang))
+    if script is None:
+        return True
+    short_lang = normalize_language_code(lang or "en", format="short")
+    allowed = _UI_LANGUAGE_SCRIPTS.get(short_lang)
+    if allowed is None:
+        return True
+    return script in allowed
+
+
 def _fact_identity(item: dict[str, Any]) -> tuple[_FactKey | None, str, set[str]]:
     text_value = item.get("text")
     text = text_value if isinstance(text_value, str) else ""
@@ -499,18 +601,105 @@ def _select_forge_facts_with_stats(
     def item_key(item: dict[str, Any]) -> _FactKey:
         return item["_forge_fid"]
 
-    recent_count = 0
-    distant_count = 0
-    weighted_count = 0
-    if len(deduped) >= limit and limit >= 5:
+    def _pick_from_pool(pool: list[dict[str, Any]], target_limit: int) -> tuple[list[dict[str, Any]], int, int, int]:
+        if target_limit <= 0 or not pool:
+            return [], 0, 0, 0
+        if len(pool) >= target_limit and target_limit >= 5:
+            recent_cutoff = datetime.now(timezone.utc) - timedelta(days=2)
+            recent_candidates = [
+                item
+                for item in pool
+                if (created := _parse_fact_datetime(item.get("created_at"))) is not None
+                and created >= recent_cutoff
+            ]
+            recent_candidates.sort(
+                key=lambda item: (
+                    _importance_weight(item),
+                    _parse_fact_datetime(item.get("created_at"))
+                    or datetime.min.replace(tzinfo=timezone.utc),
+                ),
+                reverse=True,
+            )
+            recent = _weighted_pick(recent_candidates, 2)
+            recent.sort(
+                key=lambda item: (
+                    _importance_weight(item),
+                    _parse_fact_datetime(item.get("created_at"))
+                    or datetime.min.replace(tzinfo=timezone.utc),
+                ),
+                reverse=True,
+            )
+            used = {item_key(item) for item in recent}
+            for item in recent:
+                item["_forge_recent_guaranteed"] = True
+
+            distant_candidates = [
+                item
+                for item in pool
+                if item_key(item) not in used and _fact_memory_datetime(item) is not None
+            ]
+            distant_candidates.sort(
+                key=lambda item: (
+                    _fact_memory_datetime(item) or datetime.max.replace(tzinfo=timezone.utc),
+                    -_importance_weight(item),
+                )
+            )
+            oldest_size = max(
+                1,
+                min(len(distant_candidates), max(1, len(distant_candidates) // 4)),
+            )
+            oldest_pool = distant_candidates[:oldest_size]
+            oldest_keys = {item_key(item) for item in oldest_pool}
+            distant = _weighted_pick(oldest_pool, 1)
+            for item in distant:
+                item["_forge_distant_guaranteed"] = True
+            used.update(item_key(item) for item in distant)
+
+            needed = max(0, target_limit - len(recent) - len(distant))
+            random_candidates = [
+                item
+                for item in pool
+                if item_key(item) not in used and item_key(item) not in oldest_keys
+            ]
+            weighted = _weighted_pick(random_candidates, needed)
+            if len(weighted) < needed:
+                used.update(item_key(item) for item in weighted)
+                fallback_items = [item for item in pool if item_key(item) not in used]
+                random.shuffle(fallback_items)
+                weighted.extend(fallback_items[: needed - len(weighted)])
+            random.shuffle(weighted)
+            chosen = [*recent, *weighted, *distant][:target_limit]
+            if len(chosen) < target_limit:
+                used = {item_key(item) for item in chosen}
+                fallback_items = [item for item in pool if item_key(item) not in used]
+                random.shuffle(fallback_items)
+                chosen.extend(fallback_items[: target_limit - len(chosen)])
+            if len(chosen) >= target_limit and distant:
+                distant_item = distant[0]
+                chosen = [item for item in chosen if item_key(item) != item_key(distant_item)]
+                chosen = [*chosen[: target_limit - 1], distant_item]
+            chosen = chosen[:target_limit]
+            r_count = sum(bool(item.get("_forge_recent_guaranteed")) for item in chosen)
+            d_count = sum(bool(item.get("_forge_distant_guaranteed")) for item in chosen)
+            w_count = len(chosen) - r_count - d_count
+            return chosen, r_count, d_count, w_count
+        shuffled = list(pool)
+        random.shuffle(shuffled)
+        return shuffled[:target_limit], 0, 0, 0
+
+    preferred = [item for item in deduped if _matches_ui_language(item["text"], lang)]
+    fallback_pool = [item for item in deduped if not _matches_ui_language(item["text"], lang)]
+    if len(preferred) >= limit:
+        picked, recent_count, distant_count, weighted_count = _pick_from_pool(preferred, limit)
+    elif preferred and fallback_pool:
         recent_cutoff = datetime.now(timezone.utc) - timedelta(days=2)
-        recent_candidates = [
+        pref_recent = [
             item
-            for item in deduped
+            for item in preferred
             if (created := _parse_fact_datetime(item.get("created_at"))) is not None
             and created >= recent_cutoff
         ]
-        recent_candidates.sort(
+        pref_recent.sort(
             key=lambda item: (
                 _importance_weight(item),
                 _parse_fact_datetime(item.get("created_at"))
@@ -518,7 +707,7 @@ def _select_forge_facts_with_stats(
             ),
             reverse=True,
         )
-        recent = _weighted_pick(recent_candidates, 2)
+        recent = _weighted_pick(pref_recent, min(2, len(preferred))) if len(deduped) >= limit and limit >= 5 else []
         recent.sort(
             key=lambda item: (
                 _importance_weight(item),
@@ -527,62 +716,37 @@ def _select_forge_facts_with_stats(
             ),
             reverse=True,
         )
-        used = {item_key(item) for item in recent}
+        recent_keys = {item_key(item) for item in recent}
         for item in recent:
             item["_forge_recent_guaranteed"] = True
-
-        distant_candidates = [
-            item
-            for item in deduped
-            if item_key(item) not in used and _fact_memory_datetime(item) is not None
-        ]
-        distant_candidates.sort(
-            key=lambda item: (
-                _fact_memory_datetime(item) or datetime.max.replace(tzinfo=timezone.utc),
-                -_importance_weight(item),
+        rest_preferred = [item for item in preferred if item_key(item) not in recent_keys]
+        random.shuffle(rest_preferred)
+        remaining_slots = max(0, limit - len(preferred))
+        distant: list[dict[str, Any]] = []
+        if remaining_slots > 0 and len(deduped) >= limit and limit >= 5:
+            dated_fallback = [item for item in fallback_pool if _fact_memory_datetime(item) is not None]
+            dated_fallback.sort(
+                key=lambda item: (
+                    _fact_memory_datetime(item) or datetime.max.replace(tzinfo=timezone.utc),
+                    -_importance_weight(item),
+                )
             )
+            if dated_fallback:
+                oldest_size = max(1, min(len(dated_fallback), max(1, len(dated_fallback) // 4)))
+                distant = _weighted_pick(dated_fallback[:oldest_size], 1)
+                for item in distant:
+                    item["_forge_distant_guaranteed"] = True
+        distant_keys = {item_key(item) for item in distant}
+        fallback_fillers = _weighted_pick(
+            [item for item in fallback_pool if item_key(item) not in distant_keys],
+            max(0, remaining_slots - len(distant)),
         )
-        oldest_size = max(
-            1,
-            min(len(distant_candidates), max(1, len(distant_candidates) // 4)),
-        )
-        oldest_pool = distant_candidates[:oldest_size]
-        oldest_keys = {item_key(item) for item in oldest_pool}
-        distant = _weighted_pick(oldest_pool, 1)
-        for item in distant:
-            item["_forge_distant_guaranteed"] = True
-        used.update(item_key(item) for item in distant)
-
-        needed = max(0, limit - len(recent) - len(distant))
-        random_candidates = [
-            item
-            for item in deduped
-            if item_key(item) not in used and item_key(item) not in oldest_keys
-        ]
-        weighted = _weighted_pick(random_candidates, needed)
-        if len(weighted) < needed:
-            used.update(item_key(item) for item in weighted)
-            fallback = [item for item in deduped if item_key(item) not in used]
-            random.shuffle(fallback)
-            weighted.extend(fallback[: needed - len(weighted)])
-        random.shuffle(weighted)
-        picked = [*recent, *weighted, *distant][:limit]
-        if len(picked) < limit:
-            used = {item_key(item) for item in picked}
-            fallback = [item for item in deduped if item_key(item) not in used]
-            random.shuffle(fallback)
-            picked.extend(fallback[: limit - len(picked)])
-        if len(picked) >= limit and distant:
-            distant_item = distant[0]
-            picked = [item for item in picked if item_key(item) != item_key(distant_item)]
-            picked = [*picked[: limit - 1], distant_item]
-        picked = picked[:limit]
+        picked = [*recent, *rest_preferred, *fallback_fillers, *distant][:limit]
         recent_count = sum(bool(item.get("_forge_recent_guaranteed")) for item in picked)
         distant_count = sum(bool(item.get("_forge_distant_guaranteed")) for item in picked)
-        weighted_count = len(picked) - recent_count - distant_count
+        weighted_count = (len(picked) - recent_count - distant_count) if (len(deduped) >= limit and limit >= 5) else 0
     else:
-        random.shuffle(deduped)
-        picked = deduped[:limit]
+        picked, recent_count, distant_count, weighted_count = _pick_from_pool(deduped, limit)
 
     facts = [
         {
@@ -625,9 +789,12 @@ def _select_archive_facts(
     fill_count: int = 0,
     exclude_keys: set[_FactKey] | None = None,
     lang: str | None = None,
+    preferred_fill_count: int | None = None,
+    prefer_ui_language_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     if not raw_archive:
         return [], {"archiveRawCount": 0, "archiveFilteredCount": 0}
+    resolved_lang = lang or get_global_language_full()
     archive_raw_count = len([
         item for item in raw_archive if isinstance(item, dict)
     ])
@@ -646,27 +813,52 @@ def _select_archive_facts(
         exclude_ids=exclude_ids,
         exclude_hashes=exclude_hashes,
         exclude_keys=exclude_keys,
-        lang=lang,
+        lang=resolved_lang,
     )
-    dated =[item for item in candidates if _fact_memory_datetime(item) is not None]
     archive_stats = {
         "archiveRawCount": archive_raw_count,
         "archiveFilteredCount": stats.get("filteredCount", 0),
     }
-    dated.sort(
-        key=lambda item: (
-            _fact_memory_datetime(item) or datetime.max.replace(tzinfo=timezone.utc),
-            -_importance_weight(item),
+
+    def _pick_distant(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        dated = [item for item in items if _fact_memory_datetime(item) is not None]
+        if not dated:
+            return []
+        dated.sort(
+            key=lambda item: (
+                _fact_memory_datetime(item) or datetime.max.replace(tzinfo=timezone.utc),
+                -_importance_weight(item),
+            )
         )
-    )
-    oldest_size = max(1, min(len(dated), max(1, len(dated) // 4)))
-    distant = _weighted_pick(dated[:oldest_size], 1)
-    # Candidates are already deduplicated by typed identity and hash aliases.
-    # Remove the selected object, since distinct scalar IDs can serialize alike.
-    remaining = [item for item in candidates if not distant or item is not distant[0]]
-    # Keep the distant slot last, then fill any active-memory shortfall from
-    # all other eligible archive memories, including entries without dates.
-    fillers = _weighted_pick(remaining, max(0, fill_count - len(distant)))
+        oldest_size = max(1, min(len(dated), max(1, len(dated) // 4)))
+        return _weighted_pick(dated[:oldest_size], 1)
+
+    preferred_candidates = [
+        item for item in candidates if _matches_ui_language(str(item.get("text") or ""), resolved_lang)
+    ]
+    fallback_candidates = [
+        item for item in candidates if not _matches_ui_language(str(item.get("text") or ""), resolved_lang)
+    ]
+
+    if prefer_ui_language_only:
+        distant = _pick_distant(preferred_candidates)
+        remaining_preferred = [item for item in preferred_candidates if not distant or item is not distant[0]]
+        fillers = _weighted_pick(remaining_preferred, max(0, fill_count - len(distant)))
+    else:
+        target_preferred = fill_count if preferred_fill_count is None else max(fill_count, preferred_fill_count)
+        distant = _pick_distant(preferred_candidates)
+        remaining_preferred = [item for item in preferred_candidates if not distant or item is not distant[0]]
+        preferred_fillers = _weighted_pick(remaining_preferred, max(0, target_preferred - len(distant)))
+        fillers = list(preferred_fillers)
+        if not distant and not preferred_candidates:
+            distant = _pick_distant(fallback_candidates)
+        elif not distant and len(preferred_candidates) < fill_count:
+            distant = _pick_distant(fallback_candidates)
+        remaining_fallback = [item for item in fallback_candidates if not distant or item is not distant[0]]
+        remaining_needed = max(0, fill_count - len(distant) - len(fillers))
+        if remaining_needed > 0:
+            fillers.extend(_weighted_pick(remaining_fallback, remaining_needed))
+
     return [
         {
             **item,
@@ -838,6 +1030,12 @@ async def build_forge_facts_payload(
         # commit (facts_archive.json before facts.json) is interrupted, the same row can remain in
         # both files until the next successful archive. Excluding only sampled rows would
         # deliver any unsampled such row as an 'old memory', even though it remains active.
+        preferred_active = [
+            item for item in facts if _matches_ui_language(str(item.get("text") or ""), lang)
+        ]
+        fallback_active = [
+            item for item in facts if not _matches_ui_language(str(item.get("text") or ""), lang)
+        ]
         archive_facts, archive_stats = await asyncio.to_thread(
             _select_archive_facts,
             _shareable_facts(raw_archive),
@@ -848,9 +1046,38 @@ async def build_forge_facts_payload(
             exclude_hashes=excluded_hashes | active_hashes,
             fill_count=max(0, limit - len(facts)),
             lang=lang,
+            preferred_fill_count=max(0, limit - len(preferred_active)),
+            prefer_ui_language_only=len(preferred_active) >= limit,
         )
         if archive_facts:
-            facts = [*facts[: limit - len(archive_facts)], *archive_facts]
+            if fallback_active:
+                archive_preferred = [
+                    item
+                    for item in archive_facts
+                    if _matches_ui_language(str(item.get("text") or ""), lang)
+                ]
+                archive_fallback = [
+                    item
+                    for item in archive_facts
+                    if not _matches_ui_language(str(item.get("text") or ""), lang)
+                ]
+                archive_distant = [item for item in archive_facts if item.get("distantGuaranteed")]
+                archive_preferred_non_distant = [
+                    item for item in archive_preferred if not item.get("distantGuaranteed")
+                ]
+                archive_fallback_non_distant = [
+                    item for item in archive_fallback if not item.get("distantGuaranteed")
+                ]
+                body_limit = max(0, limit - len(archive_distant))
+                ordered_body = [
+                    *preferred_active,
+                    *archive_preferred_non_distant,
+                    *fallback_active,
+                    *archive_fallback_non_distant,
+                ][:body_limit]
+                facts = [*ordered_body, *archive_distant][:limit]
+            else:
+                facts = [*facts[: limit - len(archive_facts)], *archive_facts]
             recent_count = sum(bool(item.get("recentGuaranteed")) for item in facts)
             distant_count = sum(bool(item.get("distantGuaranteed")) for item in facts)
             stats["recentGuaranteedCount"] = recent_count

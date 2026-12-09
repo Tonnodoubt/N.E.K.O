@@ -220,6 +220,7 @@ class ExtractionMixin:
                 roles=frozenset({'human', 'user'}),
             ),
             ui_language=_facts_facade.get_global_language_full(),
+            ignore_names=(lanlan_name, speaker_label, name_mapping.get('human')),
         )
         from config.prompts.prompts_memory import get_neutral_human_label
         from utils.prompt_fence import fence_safe, render_prompt_template

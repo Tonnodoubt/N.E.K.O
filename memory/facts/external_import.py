@@ -803,6 +803,7 @@ class ExternalImportMixin:
                 roles=frozenset({'ai', 'assistant'}),
             ),
             ui_language=_facts_facade.get_global_language_full(),
+            ignore_names=(lanlan_name, name_mapping.get('human')),
         )
         master_name = str(name_mapping.get('human') or '').strip() or get_neutral_human_label(prompt_lang)
         name_mapping['human'] = master_name

@@ -998,6 +998,7 @@ def retirement_source_prompt(
     if not messages:
         return formatted, ''
     from config.prompts.prompts_memory import (
+        get_fact_extraction_source_instruction,
         get_fact_source_context_tag,
         get_playing_game_context_tag,
     )
@@ -1042,11 +1043,7 @@ def retirement_source_prompt(
         total_max_tokens=total_max_tokens,
         speaker_mark=mark,
     )
-    return numbered, ('\nFor each extracted fact include source_indices: a nonempty array of 1-based SOURCE message indices '
-                      'that directly support this assertion. Return [] when there are no new facts. '
-                      'Resolve first-person statements using the SOURCE speaker, not names mentioned in the text. '
-                      'A character acknowledging or repeating a user fact does not make it a fact about the character. '
-                      'Do not infer sources from prior memory or invent source identities or timestamps.')
+    return numbered, get_fact_extraction_source_instruction(lang)
 
 
 class FactEvidenceUnavailable(RuntimeError):
